@@ -1,6 +1,7 @@
 // engine_sim.cpp - Laboratorio didatico AUTOCONTIDO (nenhum processo externo e tocado).
 // Compilar: g++ -std=c++17 -O2 engine_sim.cpp -o engine_sim
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -171,81 +172,162 @@ bool loadBalance(const std::string& path, Cents& out) {
 }
 
 // =============================================================================
-// Demonstracao
+// Interface interativa de terminal
 // =============================================================================
-static void title(const char* t) { std::cout << "\n=== " << t << " ===\n"; }
+static bool readLine(std::string& s) { return static_cast<bool>(std::getline(std::cin, s)); }
+
+// Le um numero (aceita virgula ou ponto). Enter vazio = mantem valor atual.
+static bool askFloat(const std::string& prompt, float& value) {
+    std::cout << prompt << " [atual " << value << "]: ";
+    std::string s;
+    if (!readLine(s)) return false;
+    for (char& c : s) if (c == ',') c = '.';
+    if (s.empty()) return true;
+    try { value = std::stof(s); } catch (...) { std::cout << "  Valor invalido, mantido.\n"; }
+    return true;
+}
+
+// Converte "12,50" / "12.5" / "12" em centavos SEM usar float. Retorna false se invalido.
+static bool parseCents(std::string s, Cents& out) {
+    for (char& c : s) if (c == ',') c = '.';
+    if (s.empty()) return false;
+    std::size_t dot = s.find('.');
+    std::string whole = s.substr(0, dot);
+    std::string frac  = dot == std::string::npos ? "" : s.substr(dot + 1);
+    if (whole.empty() || whole.size() > 12 || frac.size() > 2) return false;
+    for (char c : whole) if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+    for (char c : frac)  if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+    while (frac.size() < 2) frac += '0';
+    out = std::stoll(whole) * 100 + std::stoll(frac);
+    return true;
+}
+
+struct Sim {
+    SimulatedMemory mem;
+    GameClock clock;
+    Vec3 camPos{0.0f, 1.7f, 0.0f};
+    float yaw = 0.0f, pitch = 0.0f, fov = 70.0f;
+    Wallet wallet{10'000};
+    static constexpr const char* kSave = "save_local.txt";
+
+    Sim() {
+        writePosition(mem, kEntityBase, {0.0f, 0.0f, -10.0f});
+        mem.write<float>(kEntityBase + kOffMoveSpeed, 5.0f);
+        mem.write<Cents>(kEntityBase + kOffBalance, wallet.balance());
+    }
+    void syncWallet() { mem.write<Cents>(kEntityBase + kOffBalance, wallet.balance()); }
+};
+
+static void cameraMenu(Sim& s) {
+    std::cout << "\n--- CAMERA ---\n";
+    if (!askFloat("Yaw   (graus, 0 = olhando -Z)", s.yaw)) return;
+    if (!askFloat("Pitch (graus, -89..89)", s.pitch)) return;
+    s.pitch = std::fmax(-89.0f, std::fmin(89.0f, s.pitch));
+    if (!askFloat("FOV vertical (graus, 20..120)", s.fov)) return;
+    s.fov = std::fmax(20.0f, std::fmin(120.0f, s.fov));
+
+    const int W = 1280, H = 720;
+    Vec3 fwd = forwardFromYawPitch(s.yaw, s.pitch);
+    Mat4 view = lookAt(s.camPos, fwd);
+    Mat4 vp = multiply(perspective(s.fov, float(W) / H, 0.1f, 1000.0f), view);
+    Vec3 target = readPosition(s.mem, kEntityBase);
+
+    std::cout << "Camera em (" << s.camPos.x << ", " << s.camPos.y << ", " << s.camPos.z << ")\n"
+              << "Direcao: (" << fwd.x << ", " << fwd.y << ", " << fwd.z << ")\n"
+              << "ViewMatrix:\n";
+    for (int i = 0; i < 4; ++i)
+        std::cout << "  [" << std::setw(8) << view.m[i][0] << ' ' << std::setw(8) << view.m[i][1] << ' '
+                  << std::setw(8) << view.m[i][2] << ' ' << std::setw(8) << view.m[i][3] << "]\n";
+    float sx, sy;
+    std::cout << "Entidade em (" << target.x << ", " << target.y << ", " << target.z << ") -> ";
+    if (worldToScreen(vp, target, W, H, sx, sy)) {
+        bool inside = sx >= 0 && sx <= W && sy >= 0 && sy <= H;
+        std::cout << "tela (" << sx << ", " << sy << ")" << (inside ? "" : "  [fora da tela]") << "\n";
+    } else {
+        std::cout << "atras da camera (nao desenhada)\n";
+    }
+}
+
+static void timeMenu(Sim& s) {
+    std::cout << "\n--- TIMESCALE / VELOCIDADE ---\n";
+    if (!askFloat("TimeScale (0 = pausa, 0.5 = lento, 2 = rapido)", s.clock.timeScale)) return;
+    s.clock.timeScale = std::fmax(0.0f, std::fmin(10.0f, s.clock.timeScale));
+    float speed = s.mem.read<float>(kEntityBase + kOffMoveSpeed);
+    if (!askFloat("Velocidade da entidade (u/s)", speed)) return;
+    speed = std::fmax(0.0f, std::fmin(1000.0f, speed));
+    s.mem.write<float>(kEntityBase + kOffMoveSpeed, speed);
+
+    // Simula 1 segundo REAL a 60 FPS movendo a entidade em +X (dt fixo * timeScale).
+    const float realDt = 1.0f / 60.0f;
+    Vec3 pos = readPosition(s.mem, kEntityBase);
+    float startX = pos.x;
+    for (int f = 0; f < 60; ++f) pos.x += speed * s.clock.scaledDt(realDt);
+    writePosition(s.mem, kEntityBase, pos);
+    std::cout << "Simulado 1s real a 60 FPS: X " << startX << " -> " << pos.x
+              << "  (deslocou " << pos.x - startX << " u)\n";
+}
+
+static void transformMenu(Sim& s) {
+    std::cout << "\n--- TRANSFORM (leitura/escrita por endereco + offset) ---\n";
+    std::cout << std::hex << "Base da entidade: 0x" << kEntityBase << " | X +0x" << kOffPosX
+              << " Y +0x" << kOffPosY << " Z +0x" << kOffPosZ << std::dec << "\n";
+    Vec3 p = readPosition(s.mem, kEntityBase);
+    std::cout << "Posicao lida: (" << p.x << ", " << p.y << ", " << p.z << ")\n";
+    if (!askFloat("Novo X", p.x)) return;
+    if (!askFloat("Novo Y", p.y)) return;
+    if (!askFloat("Novo Z", p.z)) return;
+    writePosition(s.mem, kEntityBase, p);
+    p = readPosition(s.mem, kEntityBase);
+    std::cout << "Posicao gravada e relida: (" << p.x << ", " << p.y << ", " << p.z << ")\n";
+}
+
+static void walletMenu(Sim& s) {
+    for (;;) {
+        std::cout << "\n--- ECONOMIA --- Saldo: " << fmtMoney(s.wallet.balance()) << "\n"
+                  << " 1) Adicionar   2) Subtrair   3) Salvar em arquivo   4) Carregar do arquivo   0) Voltar\n> ";
+        std::string op;
+        if (!readLine(op) || op == "0") return;
+        if (op == "1" || op == "2") {
+            std::cout << "Valor em reais (ex.: 12,50): ";
+            std::string v; Cents c = 0;
+            if (!readLine(v)) return;
+            if (!parseCents(v, c)) { std::cout << "Valor invalido.\n"; continue; }
+            bool ok = (op == "1") ? s.wallet.add(c) : s.wallet.subtract(c);
+            std::cout << (ok ? "OK. " : (op == "1" ? "Recusado (valor invalido ou overflow). "
+                                                   : "Recusado: saldo insuficiente ou valor invalido. "));
+            s.syncWallet();
+            std::cout << "Saldo: " << fmtMoney(s.wallet.balance()) << "\n";
+            std::cout << std::hex << "(espelhado na arena em 0x" << kEntityBase + kOffBalance << std::dec << ")\n";
+        } else if (op == "3") {
+            std::cout << (saveBalance(Sim::kSave, s.wallet.balance()) ? "Salvo em " : "Falha ao salvar em ") << Sim::kSave << "\n";
+        } else if (op == "4") {
+            Cents c = 0;
+            if (loadBalance(Sim::kSave, c)) { s.wallet = Wallet(c); s.syncWallet(); std::cout << "Carregado: " << fmtMoney(c) << "\n"; }
+            else std::cout << "Nenhum arquivo valido encontrado (salve primeiro).\n";
+        }
+    }
+}
 
 int main() {
     std::cout << std::fixed << std::setprecision(3);
-    SimulatedMemory mem;
-
-    // ---- Estado inicial da entidade na arena -------------------------------
-    writePosition(mem, kEntityBase, {0.0f, 0.0f, -10.0f});
-    mem.write<float>(kEntityBase + kOffMoveSpeed, 5.0f);   // 5 u/s
-    mem.write<Cents>(kEntityBase + kOffBalance, 10'000);   // R$ 100,00
-
-    // ---- Item 3: leitura/escrita de Transform ------------------------------
-    title("3) Transform XYZ por endereco + offset");
-    std::cout << std::hex << "Base da entidade (ilustrativo): 0x" << kEntityBase
-              << "  | PosX em 0x" << kEntityBase + kOffPosX << std::dec << "\n";
-    Vec3 p = readPosition(mem, kEntityBase);
-    std::cout << "Posicao lida:   (" << p.x << ", " << p.y << ", " << p.z << ")\n";
-    writePosition(mem, kEntityBase, {2.0f, 1.0f, -12.0f});
-    p = readPosition(mem, kEntityBase);
-    std::cout << "Posicao nova:   (" << p.x << ", " << p.y << ", " << p.z << ")\n";
-
-    // ---- Item 2: TimeScale -------------------------------------------------
-    title("2) Game loop com TimeScale / multiplicador de velocidade");
-    GameClock clock;
-    const float realDt = 1.0f / 60.0f;
-    for (float scale : {1.0f, 0.5f, 2.0f, 0.0f}) {
-        clock.timeScale = scale;
-        Vec3 pos{0, 0, 0};
-        float speed = mem.read<float>(kEntityBase + kOffMoveSpeed);
-        for (int frame = 0; frame < 60; ++frame)           // 1s real a 60 FPS
-            pos.x += speed * clock.scaledDt(realDt);       // mover ao longo de +X
-        std::cout << "TimeScale " << std::setw(5) << scale << " -> deslocamento em 1s real: " << pos.x << " u\n";
+    Sim sim;
+    std::cout << "=== Laboratorio de Engine (simulacao local e autocontida) ===\n";
+    for (;;) {
+        std::cout << "\n===== MENU =====\n"
+                  << " 1) Camera / ViewMatrix\n"
+                  << " 2) TimeScale / velocidade\n"
+                  << " 3) Transform XYZ\n"
+                  << " 4) Economia virtual\n"
+                  << " 0) Sair\n> ";
+        std::string op;
+        if (!readLine(op) || op == "0") break;
+        if      (op == "1") cameraMenu(sim);
+        else if (op == "2") timeMenu(sim);
+        else if (op == "3") transformMenu(sim);
+        else if (op == "4") walletMenu(sim);
+        else std::cout << "Opcao invalida.\n";
     }
-    // Multiplicador direto na variavel de velocidade (alternativa ao TimeScale)
-    mem.write<float>(kEntityBase + kOffMoveSpeed, mem.read<float>(kEntityBase + kOffMoveSpeed) * 1.5f);
-    std::cout << "Velocidade apos x1.5: " << mem.read<float>(kEntityBase + kOffMoveSpeed) << " u/s\n";
-
-    // ---- Item 1: Camera, ViewMatrix e projecao -----------------------------
-    title("1) Camera: yaw/pitch -> ViewMatrix -> world-to-screen");
-    Vec3 camPos{0.0f, 1.7f, 0.0f};
-    float yaw = 0.0f, pitch = 0.0f;
-    const int W = 1280, H = 720;
-    Mat4 proj = perspective(70.0f, float(W) / H, 0.1f, 1000.0f);
-    Vec3 target = readPosition(mem, kEntityBase);          // entidade local da simulacao
-
-    for (float y : {0.0f, 10.0f, -10.0f, 180.0f}) {
-        yaw = y;
-        Vec3 fwd = forwardFromYawPitch(yaw, pitch);
-        Mat4 view = lookAt(camPos, fwd);
-        Mat4 viewProj = multiply(proj, view);
-        float sx, sy;
-        std::cout << "yaw=" << std::setw(6) << yaw << " fwd=(" << fwd.x << "," << fwd.y << "," << fwd.z << ") ";
-        if (worldToScreen(viewProj, target, W, H, sx, sy))
-            std::cout << "-> tela (" << sx << ", " << sy << ")\n";
-        else
-            std::cout << "-> alvo atras da camera (nao desenhado)\n";
-    }
-
-    // ---- Item 4: Economia --------------------------------------------------
-    title("4) Economia virtual");
-    const std::uint32_t balAddr = kEntityBase + kOffBalance;
-    Wallet wallet(mem.read<Cents>(balAddr));
-    std::cout << "Saldo inicial: " << fmtMoney(wallet.balance()) << "\n";
-    wallet.add(2'550);
-    std::cout << "Apos +25,50:   " << fmtMoney(wallet.balance()) << "\n";
-    if (wallet.subtract(5'000)) std::cout << "Compra R$ 50,00 OK -> " << fmtMoney(wallet.balance()) << "\n";
-    if (!wallet.subtract(999'999)) std::cout << "Compra recusada (saldo insuficiente): " << fmtMoney(wallet.balance()) << "\n";
-    mem.write<Cents>(balAddr, wallet.balance());           // espelha na arena
-    std::cout << std::hex << "Saldo na arena em 0x" << balAddr << std::dec
-              << " = " << fmtMoney(mem.read<Cents>(balAddr)) << "\n";
-    saveBalance("save_local.txt", wallet.balance());
-    Cents loaded = 0;
-    if (loadBalance("save_local.txt", loaded)) std::cout << "Carregado de save_local.txt: " << fmtMoney(loaded) << "\n";
-
+    std::cout << "\nEncerrado. Pressione Enter para fechar...";
+    std::string dummy; std::getline(std::cin, dummy);
     return 0;
 }
